@@ -1,0 +1,11 @@
+@InventoryService_HostAddress = http://localhost:5278
+
+GET {{InventoryService_HostAddress}}/openapi/v1.json
+Accept: application/json
+
+###
+
+GET {{InventoryService_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

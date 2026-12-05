@@ -1,0 +1,11 @@
+@ApiGateway_HostAddress = http://localhost:5111
+
+GET {{ApiGateway_HostAddress}}/openapi/v1.json
+Accept: application/json
+
+###
+
+GET {{ApiGateway_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
