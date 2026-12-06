@@ -1,7 +1,7 @@
 (() => {
   const API_BASE = window.dashboardConfig?.apiBaseUrl || "http://localhost:5111";
   const byId = (id) => document.getElementById(id);
-  const state = { users: [], products: [], orders: [], events: [], toastTimer: null };
+  const state = { users: [], products: [], orders: [], events: [], deadLetters: [], toastTimer: null };
 
   function escapeHtml(value) {
     return String(value ?? "").replace(/[&<>"']/g, (character) => ({
@@ -180,6 +180,51 @@
   });
 
   byId("refresh-button").addEventListener("click", () => refreshData(true));
+  byId("dlq-refresh-button").addEventListener("click", () => refreshDeadLetters(true));
+
+  function renderDeadLetters() {
+    byId("dlq-count").textContent = `${state.deadLetters.length} message${state.deadLetters.length === 1 ? "" : "s"} · replay limit applies per record`;
+    const list = byId("dlq-list");
+    if (!state.deadLetters.length) {
+      list.innerHTML = '<div class="event-empty"><strong>DLQ is clear</strong><span>Failed inventory replies will appear here.</span></div>';
+      return;
+    }
+
+    list.innerHTML = state.deadLetters.map((message) => `
+      <article class="dlq-card">
+        <div class="dlq-card-header"><div><strong>${escapeHtml(message.eventType)}</strong><span class="event-topic">inventory-events-dlq</span></div>
+          <button class="button replay-button" type="button" data-partition="${Number(message.partition)}" data-offset="${Number(message.offset)}" ${Number(message.replayCount) >= 3 ? "disabled" : ""}>Replay</button></div>
+        <div class="dlq-source">Source ${escapeHtml(message.sourceTopic)} [${Number(message.sourcePartition)}] @ ${Number(message.sourceOffset)} · attempts ${Number(message.processingAttempts)} · replays ${Number(message.replayCount)}</div>
+        <div class="dlq-reason">${escapeHtml(message.failureType)}: ${escapeHtml(message.failureReason)}</div>
+        <pre class="event-body">${escapeHtml(message.originalPayload)}</pre>
+        <div class="event-time">DLQ ${escapeHtml(new Date(message.deadLetteredAtUtc).toLocaleString())} · DLQ partition ${Number(message.partition)} · offset ${Number(message.offset)}</div>
+      </article>`).join("");
+  }
+
+  async function refreshDeadLetters(showErrors = false) {
+    try {
+      const messages = await api("/api/admin/inventory-events/dlq?limit=100");
+      state.deadLetters = Array.isArray(messages) ? messages : [];
+      renderDeadLetters();
+    } catch (error) {
+      if (showErrors) showToast(`DLQ: ${error.message}`, true);
+      byId("dlq-count").textContent = "Unable to load DLQ";
+    }
+  }
+
+  byId("dlq-list").addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-partition][data-offset]");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      const result = await api(`/api/admin/inventory-events/dlq/${button.dataset.partition}/${button.dataset.offset}/replay`, { method: "POST" });
+      showToast(`Replayed ${result.eventType} to ${result.topic} at ${result.partition}:${result.offset}.`);
+      await refreshDeadLetters();
+    } catch (error) {
+      showToast(`Replay failed: ${error.message}`, true);
+      button.disabled = false;
+    }
+  });
 
   function addEvent(event) {
     state.events.unshift(event);
@@ -188,7 +233,7 @@
     const list = byId("event-list");
     const empty = list.querySelector(".event-empty");
     if (empty) empty.remove();
-    const topicClass = event.topic === "user-events" ? "user" : event.topic === "order-events" ? "order" : "inventory";
+    const topicClass = event.topic.includes("dlq") ? "dlq" : event.topic === "user-events" ? "user" : event.topic === "order-events" ? "order" : "inventory";
     const card = document.createElement("article");
     card.className = `event-card ${topicClass}`;
     const time = new Date(event.receivedAtUtc).toLocaleTimeString();
@@ -221,7 +266,9 @@
 
   checkGateway();
   refreshData(true);
+  refreshDeadLetters(true);
   connectEventStream();
   setInterval(refreshData, 4000);
+  setInterval(refreshDeadLetters, 10000);
   setInterval(checkGateway, 15000);
 })();

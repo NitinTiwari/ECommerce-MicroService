@@ -1,7 +1,16 @@
 using System.Text.Json;
 using Confluent.Kafka;
+using Confluent.Kafka.Admin;
 
 var builder = WebApplication.CreateBuilder(args);
+
+var bootstrapServers = builder.Configuration["Kafka:BootstrapServers"]
+    ?? throw new InvalidOperationException("Kafka:BootstrapServers is required.");
+var topics = builder.Configuration.GetSection("Kafka:Topics").Get<string[]>()
+    ?? throw new InvalidOperationException("Kafka:Topics must contain at least one topic.");
+
+await EnsureTopicsExistAsync(bootstrapServers, topics);
+
 var app = builder.Build();
 
 app.UseDefaultFiles();
@@ -10,10 +19,8 @@ app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
 
 app.MapGet("/api/events/stream", async (HttpContext context, IConfiguration configuration, ILogger<Program> logger) =>
 {
-    var bootstrapServers = configuration["Kafka:BootstrapServers"]
+    var streamBootstrapServers = configuration["Kafka:BootstrapServers"]
         ?? throw new InvalidOperationException("Kafka:BootstrapServers is required.");
-    var topics = configuration.GetSection("Kafka:Topics").Get<string[]>()
-        ?? throw new InvalidOperationException("Kafka:Topics must contain at least one topic.");
 
     context.Response.Headers.CacheControl = "no-cache";
     context.Response.Headers["X-Accel-Buffering"] = "no";
@@ -22,7 +29,7 @@ app.MapGet("/api/events/stream", async (HttpContext context, IConfiguration conf
 
     var consumerConfig = new ConsumerConfig
     {
-        BootstrapServers = bootstrapServers,
+        BootstrapServers = streamBootstrapServers,
         GroupId = $"ecommerce-dashboard-{Guid.NewGuid():N}",
         AutoOffsetReset = AutoOffsetReset.Latest,
         EnableAutoCommit = false
@@ -75,3 +82,41 @@ app.MapGet("/api/events/stream", async (HttpContext context, IConfiguration conf
 });
 
 app.Run();
+
+static async Task EnsureTopicsExistAsync(string bootstrapServers, string[] topics)
+{
+    if (topics.Length == 0)
+        throw new InvalidOperationException("Kafka:Topics must contain at least one topic.");
+
+    using var adminClient = new AdminClientBuilder(new AdminClientConfig
+    {
+        BootstrapServers = bootstrapServers
+    }).Build();
+
+    foreach (var topic in topics.Distinct(StringComparer.Ordinal))
+    {
+        var metadata = adminClient.GetMetadata(topic, TimeSpan.FromSeconds(5));
+        var topicMetadata = metadata.Topics.SingleOrDefault(candidate => candidate.Topic == topic);
+
+        if (topicMetadata is not null && !topicMetadata.Error.IsError)
+            continue;
+
+        try
+        {
+            await adminClient.CreateTopicsAsync(new[]
+            {
+                new TopicSpecification
+                {
+                    Name = topic,
+                    NumPartitions = 1,
+                    ReplicationFactor = 1
+                }
+            });
+        }
+        catch (CreateTopicsException exception) when (
+            exception.Results.All(result =>
+                result.Error.Code is ErrorCode.NoError or ErrorCode.TopicAlreadyExists))
+        {
+        }
+    }
+}

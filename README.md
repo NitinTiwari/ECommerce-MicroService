@@ -45,13 +45,36 @@ flowchart LR
 	KafkaUi -. inspect topics/messages .-> Kafka
 ```
 
-The dashed database-to-Kafka paths represent each service's **outbox worker**: business data and an outbox message are saved in the same database operation; a background worker later publishes pending messages to Kafka. Kafka delivery is asynchronous, so an API response can precede the corresponding event appearing in the dashboard.
+The dashed database-to-Kafka paths represent each service's **outbox relay**. The relay is not a separate service: each API hosts the shared `OutboxPublisherWorker<TDbContext>` as a background worker. It polls that service's database for pending outbox rows and publishes them to Kafka. Kafka delivery is asynchronous, so an API response can precede the corresponding event appearing in the dashboard.
+
+## Architecture and design patterns
+
+| Pattern | How this solution uses it |
+|---|---|
+| **Microservices architecture** | UserService, InventoryService, and OrderService are separately hosted APIs with service-specific data stores and responsibilities. |
+| **API Gateway** | YARP exposes one HTTP entry point and routes user, inventory, and order paths to their owning services. |
+| **Rate limiting** | ASP.NET Core applies an in-memory token bucket per client IP at the gateway, protecting all proxied API routes with a bounded burst and HTTP 429 responses when the allowance is exhausted. |
+| **Event-driven architecture** | Services exchange integration events asynchronously through Kafka topics instead of making synchronous service-to-service calls for order processing. |
+| **Transactional Outbox** | Each service saves a business change and its outgoing event record in the same local database transaction. Its hosted outbox relay later publishes pending records to Kafka; SQL Server and Kafka are not coordinated with two-phase commit. |
+| **Idempotent Consumer** | InventoryService and OrderService record processed event IDs in `ProcessedEvents` to recognize duplicate deliveries and avoid repeating event effects. Delivery is still at least once, not globally exactly once. |
+| **Choreography-based Saga** | Order processing is coordinated by events: OrderService publishes `OrderCreatedEvent`, InventoryService reserves or rejects stock, and OrderService confirms or cancels the order from the reply event. There is no central saga orchestrator. |
+| **Dependency Injection** | ASP.NET Core DI supplies DbContexts, Kafka producers, and hosted background consumers/publishers to endpoints and services. |
+
+### Outbox relay and transaction boundaries
+
+Each of `UserService`, `InventoryService`, and `OrderService` registers the shared `OutboxPublisherWorker<TDbContext>` as a hosted background service. API handlers save the business data and its outbox row together with EF Core in one local database save/transaction. The relay polls for unprocessed rows (up to 20 per batch), publishes each to Kafka, and then saves the row's `ProcessedOnUtc` marker. On a publish failure, the row remains pending and is retried on a later poll.
+
+This implementation does **not** use a separate relay microservice or distributed two-phase commit (2PC). It avoids the dual-write problem by committing the business change and event intent atomically in SQL Server, then publishing to Kafka asynchronously. Therefore the API can succeed before Kafka publication completes; a Kafka outage leaves the outbox row available for retry.
+
+The relay provides **at-least-once**, not exactly-once, delivery. If Kafka accepts a message but the service fails before its processed marker is committed, the relay can publish that message again after restart/retry. Consumers should therefore be idempotent; InventoryService and OrderService use processed-event tracking for that purpose. This protects against duplicates, but is not a cross-database/Kafka atomic transaction.
+
+**Patterns not currently implemented:** endpoints use EF Core DbContexts directly rather than a dedicated Repository layer. The codebase is not structured as full CQRS with separate read/write models or pipelines; it has distinct endpoints but shares the same persistence model.
 
 ## Projects and responsibilities
 
 | Project | Responsibility | Main persisted data / behavior |
 |---|---|---|
-| `ApiGateway` | YARP reverse proxy and dashboard CORS policy | Routes `/api/users/**`, `/api/orders/**`, `/api/inventory/**` to their API services; `GET /health` |
+| `ApiGateway` | YARP reverse proxy, dashboard CORS policy, and per-client rate limiting | Routes `/api/users/**`, `/api/orders/**`, `/api/inventory/**` to their API services; `GET /health` |
 | `UserService` | Customer API and `UserCreatedEvent` producer | `Users`, `OutboxMessages` |
 | `InventoryService` | Product and stock API; order-event consumer; inventory-event producer | `Products`, `OutboxMessages`, `ProcessedEvents` |
 | `OrderService` | Order API and inventory-reply consumer | `Orders`, `OutboxMessages`, `ProcessedEvents` |
@@ -82,6 +105,12 @@ The dashed database-to-Kafka paths represent each service's **outbox worker**: b
 | Kafka external listener | `localhost:9092` | Used by locally running .NET services and dashboard |
 
 Each API service and the gateway has a `GET /health` route. API services expose OpenAPI JSON at `/openapi/v1.json` in Development.
+
+## API gateway rate limiting
+
+The API Gateway uses ASP.NET Core's built-in token-bucket rate limiter for requests routed through YARP. Each client IP address gets a bucket with capacity for 60 requests; 60 tokens are replenished every minute. This allows short bursts while limiting sustained traffic. Requests are not queued: once the bucket is empty, the gateway returns `429 Too Many Requests`, a JSON message, and a `Retry-After` header. The gateway `/health` endpoint is excluded so health probes continue to work during traffic spikes.
+
+The limit applies to all routes through the gateway, including user, order, inventory, and DLQ admin APIs. Calls made directly to the individual service ports bypass gateway rate limiting; use the gateway as the client-facing entry point. The current limiter is in-memory and per gateway process, so multiple gateway replicas each maintain separate limits. For a distributed or production deployment, enforce a shared limit at the edge/API management layer or use a distributed rate-limiting store, and configure trusted forwarded headers before partitioning on client IP behind a proxy.
 
 ## Run locally
 
@@ -124,6 +153,8 @@ dotnet run --project .\ECommerceDashboard\ECommerceDashboard.csproj --launch-pro
 ```
 
 Open <http://localhost:5112>. The dashboard sends browser API requests to the gateway at `http://localhost:5111`; the gateway allows the dashboard's local origin. The dashboard's Kafka consumer runs in the dashboard process and connects to `localhost:9092`.
+
+The dashboard lets you create customers and products, restock products, submit orders, refresh user/inventory/order data, and follow asynchronous order status from Pending to Confirmed or Cancelled. Its event stream displays messages received after it connects, including topic, event type, key, payload, partition, and offset. It is an observer with a unique consumer group, starts at Kafka's latest offsets, and does not commit offsets; use Kafka UI at <http://localhost:8080> to inspect older messages. The dashboard also lists `inventory-events-dlq` records and provides Development-only replay controls; see [DLQ recovery](#e-inventory-reply-poison-message-and-dlq-recovery) for behavior and cautions.
 
 ### 4. Check service health
 
@@ -190,11 +221,50 @@ A successful order eventually becomes `Confirmed`; available stock decreases by 
 |---|---|---|---|
 | `user-events` | UserService outbox worker | Dashboard observer | `UserCreatedEvent` |
 | `order-events` | OrderService outbox worker | InventoryService, dashboard observer | `OrderCreatedEvent` |
-| `inventory-events` | InventoryService outbox worker | OrderService, dashboard observer | `ProductCreatedEvent`, `StockReservedEvent`, `StockFailedEvent` |
+| `inventory-events` | InventoryService outbox worker | OrderService reply consumer, dashboard observer | `ProductCreatedEvent`, `StockReservedEvent`, `StockFailedEvent` |
+| `inventory-events-dlq` | OrderService reply consumer | Dashboard observer and Development-only replay API | `DeadLetterMessage` envelope containing original inventory event and failure metadata |
 
 Outbox messages use the entity/order ID as their Kafka key and include an `event-type` Kafka header. The dashboard displays topic, event type, payload, partition, and offset for messages received during its current session.
 
-The dashboard consumer uses a unique group ID, starts at the latest offsets, and does not commit offsets. It is an observer and does not compete with the service consumers. To inspect earlier records, use Kafka UI at <http://localhost:8080>.
+The dashboard consumer uses a unique group ID, starts at the latest offsets, and does not commit offsets. It is an observer and does not compete with the service consumers. It also listens to `inventory-events-dlq`; the dashboard lists DLQ records and provides a replay action in Development. To inspect earlier records, use Kafka UI at <http://localhost:8080>.
+
+### Purpose of `inventory-events-dlq`
+
+`inventory-events-dlq` is the dead-letter topic for inventory replies that the `OrderService` could not process after its configured retries. It separates poison or repeatedly failing `inventory-events` messages from the normal reply stream so an operational error does not block later orders.
+
+The consumer sends a message to this topic when:
+
+- The inventory reply payload is malformed, invalid, or has an unsupported/missing event type.
+- The database or another transient operation fails after the configured processing attempts.
+- The replay count reaches `Kafka:DeadLetter:MaxReplayCount`.
+
+The DLQ record preserves the original key and payload plus diagnostic fields such as source topic, partition and offset, event type, failure type and reason, processing attempts, replay count, source timestamp, and dead-letter timestamp. Kafka headers include `event-type=DeadLetterMessage`, the original event type, source coordinates, processing attempts, replay count, failure type, and failure reason.
+
+A DLQ record is quarantined, not an automatic retry queue:
+
+1. `OrderService` reads from `inventory-events`.
+2. It applies bounded exponential-backoff retries for transient processing failures.
+3. Permanent poison or exhausted retries are published to `inventory-events-dlq` and acknowledged by Kafka.
+4. Only after DLQ publication succeeds does `OrderService` commit the original source offset.
+5. If DLQ publication fails, `OrderService` logs Critical and stops without committing, allowing Kafka to redeliver the original message after restart.
+
+The topic is operationally visible in Kafka UI and can be inspected/replayed only through the Development-only management endpoints. Replay republishes the original payload to `inventory-events`, increments the replay count in Kafka headers, and does not delete the DLQ record. Replaying repeatedly is bounded by `MaxReplayCount` (default `3`). Fix the underlying database/code/configuration issue before replaying.
+
+### Kafka topic provisioning and DLQ administration
+
+On dashboard startup, `ECommerceDashboard` checks all configured topics in `appsettings.json` and creates missing topics with one partition and a replication factor of `1`. This avoids a consumer subscription failing with `Unknown topic or partition` when no producer has created the topic yet.
+
+Development-only endpoints, routed through the API Gateway:
+
+```powershell
+# List up to 200 DLQ records
+Invoke-RestMethod "http://localhost:5111/api/admin/inventory-events/dlq?limit=50"
+
+# Replay a record identified by its DLQ partition and offset
+Invoke-RestMethod -Method Post "http://localhost:5111/api/admin/inventory-events/dlq/0/12/replay"
+```
+
+The replay endpoint responds `202 Accepted` for a successful replay, `404 Not Found` when the record is absent, `409 Conflict` when the replay limit has been reached, and `422 Unprocessable Entity` for an invalid DLQ envelope. These endpoints provide no authentication or authorization in the current implementation and must remain disabled outside trusted Development environments.
 
 ## Functional scenarios and event flows
 
@@ -210,6 +280,10 @@ The dashboard consumer uses a unique group ID, starts at the latest offsets, and
 | Order references missing product | `POST /api/orders` → `202 Accepted`, initially Pending | Order saved; stock unchanged; cancellation reason stored | `OrderCreatedEvent`, then `StockFailedEvent`; order becomes Cancelled |
 | Kafka temporarily unavailable after an API write | API can still return success after its database transaction | Business row and pending outbox row remain stored | Outbox worker logs publish errors and retries pending rows; UI event is delayed |
 | Database unavailable at write/startup | Request or service startup fails | No successful write | Corresponding outbox event is not published |
+| Inventory reply is malformed or has an unsupported event type | Source request already returned; no HTTP response is involved | No order status update | Immediately publish a `DeadLetterMessage` to `inventory-events-dlq`; commit source offset only after Kafka acknowledges DLQ publish |
+| Temporary database failure processing inventory reply | Consumer retries with exponential backoff, up to 3 attempts | State is saved only if a retry succeeds | After exhaustion, publish to `inventory-events-dlq`; source offset is committed only after DLQ acknowledgement |
+| DLQ publish fails | Consumer logs Critical and stops instead of advancing the source offset | Source message remains uncommitted | Kafka will redeliver the source message when the consumer restarts |
+| Operator replays a DLQ record | Development-only POST API republishes original payload to original topic | Normal consumer applies its usual idempotency check | Replay count is bounded; a failed replay is quarantined again |
 
 ### A. Create a customer
 
@@ -326,6 +400,42 @@ sequenceDiagram
 
 The UI receives HTTP 202 when the order is first accepted, not a synchronous stock decision. It should poll the order or watch the dashboard's status panel until the asynchronous result arrives.
 
+### E. Inventory reply poison message and DLQ recovery
+
+```mermaid
+sequenceDiagram
+    participant K as Kafka inventory-events
+    participant C as OrderService consumer
+    participant DB as OrderDb
+    participant DLQ as Kafka inventory-events-dlq
+    participant Admin as Dashboard / Dev replay API
+
+    K->>C: Deliver event at partition P, offset N
+    C->>C: Validate event type and payload
+    loop Transient error, up to configured attempts
+        C->>DB: Apply event
+        DB-->>C: Temporary failure
+        C->>C: Exponential backoff; do not consume/commit past this message
+    end
+    C->>DLQ: Publish original payload + source coordinates + failure + attempts
+    DLQ-->>C: Broker acknowledges publish
+    C->>K: Commit source offset N+1
+    Admin->>DLQ: Inspect bounded DLQ records
+    Admin->>K: Replay selected original payload to its source topic
+    K->>C: Deliver replay with incremented replay-count header
+```
+
+Malformed JSON, invalid required fields, and unsupported/missing event types are treated as permanent poison and sent to the DLQ without transient retries. Other processing exceptions receive bounded exponential-backoff retries (defaults: 3 attempts, 500 ms base delay). The consumer processes one message at a time; it does not fetch/commit later messages while retrying the current record. After successful DLQ publication, it commits that source record and continues. If DLQ publication fails, it logs Critical and stops without committing, allowing Kafka redelivery after restart.
+
+The `DeadLetterMessage` value includes source topic/partition/offset, original key, event type and payload, source timestamp, failure type/reason, processing attempts, replay count, and dead-letter timestamp. Kafka headers mirror the key diagnostic fields. OrderService logs each quarantine operation.
+
+Development-only management endpoints are exposed through YARP:
+
+- `GET /api/admin/inventory-events/dlq?limit=50` lists at most 200 stored DLQ messages.
+- `POST /api/admin/inventory-events/dlq/{partition}/{offset}/replay` republishes the original key/payload to its original topic, waits for broker acknowledgement, and adds replay metadata. Replay is capped at 3 attempts per DLQ record by default.
+
+The dashboard shows DLQ records and replay controls. Replay does not delete the original DLQ record. Fix the underlying cause before replaying. Since replay republishes to the end of the source topic, it may be processed after newer records and cannot restore historical ordering; use it only when that ordering consequence is acceptable. Keep the replay endpoints restricted to trusted Development environments; they have no production authentication/authorization layer.
+
 ## Reliability and current boundaries
 
 - Business state and corresponding outbox rows are persisted together for customer creation, product creation, and order creation. A later Kafka outage leaves pending rows available for publisher retries.
@@ -334,7 +444,7 @@ The UI receives HTTP 202 when the order is first accepted, not a synchronous sto
 - Restocking currently updates the database only; it does not produce an inventory event.
 - UserCreated/ProductCreated events describe creation; no customer-update, product-update, or restock event is currently defined.
 - `EnsureCreated` is used for local startup convenience. It is not a schema migration strategy; use EF Core migrations when evolving deployed schemas.
-- The dashboard event stream starts at Kafka's latest offsets. It will not replay events produced before the dashboard connected.
+- The dashboard event stream starts at Kafka's latest offsets. It will not replay events produced before the dashboard connected; the DLQ management list is a separate bounded read from the beginning of its topic.
 - Health routes are liveness endpoints; they do not check SQL Server or Kafka readiness.
 - The gateway's YARP destinations and dashboard CORS origin are configured for local HTTP ports. Update configuration when hosting services in containers or at other addresses.
 
@@ -351,7 +461,7 @@ dotnet build .\ECommerce.slnx
 ```text
 .
 ├── ApiGateway/          YARP routes and gateway health endpoint
-├── ECommerceDashboard/  Browser dashboard, Kafka SSE observer, and project README
+├── ECommerceDashboard/  Browser dashboard and Kafka SSE observer
 ├── InventoryService/   Product API, stock logic, and OrderCreated consumer
 ├── OrderService/       Order API and inventory reply consumer
 ├── Shared.Contracts/    Integration events and generic outbox publisher

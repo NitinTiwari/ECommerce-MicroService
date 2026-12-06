@@ -94,7 +94,14 @@
             <div class="panel-heading"><div><span class="step event-step">KAFKA</span><h2>Event stream</h2></div><span class="stream-state" id="stream-state">LIVE</span></div>
             <p class="event-intro">A read-only consumer listens for new messages on user-events, order-events, and inventory-events.</p>
             <div class="event-list" id="event-list" aria-live="polite"><div class="event-empty"><span class="empty-orbit">⌁</span><strong>Waiting for events</strong><span>New Kafka messages will appear here.</span></div></div>
-            <div class="panel-footer"><span id="event-topic-label">Topics: user-events · order-events · inventory-events</span></div>
+            <div class="panel-footer"><span id="event-topic-label">Topics: user-events · order-events · inventory-events · inventory-events-dlq</span></div>
+          </article>
+
+          <article class="panel dlq-panel">
+            <div class="panel-heading"><div><span class="step dlq-step">DLQ</span><h2>Quarantined inventory replies</h2></div><button class="icon-button" id="dlq-refresh-button" type="button" title="Refresh dead-letter messages" aria-label="Refresh dead-letter messages">↻</button></div>
+            <p class="event-intro">Messages are listed from <code>inventory-events-dlq</code>. Replay republishes the original payload to its source topic; fix the cause first. Development-only admin endpoint.</p>
+            <div class="dlq-list" id="dlq-list" aria-live="polite"><div class="event-empty"><strong>Loading dead-letter messages…</strong></div></div>
+            <div class="panel-footer"><span id="dlq-count">0 messages · replay is limited per record</span></div>
           </article>
         </div>
       </section>

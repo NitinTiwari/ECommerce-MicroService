@@ -33,4 +33,8 @@ if (app.Environment.IsDevelopment())
 }
 app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
 app.MapOrderEndpoints();
+if (app.Environment.IsDevelopment())
+{
+    app.MapInventoryReplyDeadLetterEndpoints();
+}
 app.Run();
