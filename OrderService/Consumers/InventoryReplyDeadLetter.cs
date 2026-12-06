@@ -1,5 +1,6 @@
 namespace OrderService.Consumers;
 
+/// <summary>Preserves a failed inventory reply and its processing details for inspection or replay.</summary>
 public sealed record InventoryReplyDeadLetter(
     string SourceTopic,
     int SourcePartition,

@@ -1,5 +1,6 @@
 ﻿namespace OrderService.Models;
 
+/// <summary>Describes the current outcome of an order's stock reservation.</summary>
 public enum OrderStatus
 {
     Pending,
@@ -7,6 +8,7 @@ public enum OrderStatus
     Cancelled
 }
 
+/// <summary>Represents an order as it moves through asynchronous stock reservation.</summary>
 public class Order
 {
     public Guid Id { get; set; }

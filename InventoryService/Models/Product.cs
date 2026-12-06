@@ -2,6 +2,7 @@ using System.ComponentModel.DataAnnotations;
 
 namespace InventoryService.Models;
 
+/// <summary>Represents a product and the quantity currently available for orders.</summary>
 public class Product
 {
     public Guid Id { get; set; }

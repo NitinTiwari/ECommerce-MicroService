@@ -5,6 +5,7 @@ using OrderService.Data;
 using OrderService.Endpoints;
 using Shared.Contracts.Outbox;
 
+// Register OrderService dependencies and its HTTP API.
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 
@@ -23,6 +24,8 @@ builder.Services.AddHostedService<OutboxPublisherWorker<OrderDbContext>>();
 builder.Services.AddHostedService<InventoryReplyConsumer>();
 
 var app = builder.Build();
+
+// Create the local database before accepting requests.
 await using (var scope = app.Services.CreateAsyncScope())
 {
     await scope.ServiceProvider.GetRequiredService<OrderDbContext>().Database.EnsureCreatedAsync();

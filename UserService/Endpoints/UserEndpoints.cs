@@ -7,15 +7,20 @@ using UserService.Models;
 
 namespace UserService.Endpoints;
 
+/// <summary>Contains the fields required to register a customer.</summary>
 public record CreateUserRequest(string FullName, string Email);
 
+/// <summary>Maps the HTTP routes for creating and reading customers.</summary>
 public static class UserEndpoints
 {
+    /// <summary>Registers the customer API routes on the application.</summary>
     public static void MapUserEndpoints(this WebApplication app)
     {
+        // Return customers in name order without tracking read-only entities.
         app.MapGet("/api/users", async (UserDbContext db, CancellationToken cancellationToken) =>
             Results.Ok(await db.Users.AsNoTracking().OrderBy(user => user.FullName).ToListAsync(cancellationToken)));
 
+        // Validate and save the customer and its event together in the database.
         app.MapPost("/api/users", async (CreateUserRequest req, UserDbContext db, IConfiguration configuration, CancellationToken cancellationToken) =>
         {
             if (string.IsNullOrWhiteSpace(req.FullName) || req.FullName.Length > 200 ||
@@ -65,6 +70,7 @@ public static class UserEndpoints
             return Results.Created($"/api/users/{user.Id}", user);
         });
 
+        // Find one customer by ID, returning 404 when it does not exist.
         app.MapGet("/api/users/{id:guid}", async (Guid id, UserDbContext db, CancellationToken cancellationToken) =>
         {
             var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == id, cancellationToken);

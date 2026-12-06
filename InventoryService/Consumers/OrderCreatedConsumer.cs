@@ -7,12 +7,14 @@ using Shared.Contracts.Outbox;
 
 namespace InventoryService.Consumers;
 
+/// <summary>Consumes order requests, reserves stock, and stores the inventory reply in the outbox.</summary>
 public class OrderCreatedConsumer : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IConfiguration _config;
     private readonly ILogger<OrderCreatedConsumer> _logger;
 
+    /// <summary>Creates the consumer with database scope, Kafka settings, and logging.</summary>
     public OrderCreatedConsumer(
         IServiceScopeFactory scopeFactory,
         IConfiguration config,
@@ -23,6 +25,7 @@ public class OrderCreatedConsumer : BackgroundService
         _logger = logger;
     }
 
+    /// <summary>Reads order events and commits each offset after its database work succeeds.</summary>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var consumerConfig = new ConsumerConfig
@@ -58,6 +61,7 @@ public class OrderCreatedConsumer : BackgroundService
         }
     }
 
+    /// <summary>Checks duplicate orders, updates stock, and saves the reply event in the outbox.</summary>
     private static async Task ProcessOrderCreated(
         InventoryDbContext db,
         OrderCreatedEvent evt,
@@ -100,6 +104,7 @@ public class OrderCreatedConsumer : BackgroundService
         await db.SaveChangesAsync(ct);
     }
 
+    /// <summary>Creates the outbox row used to publish an inventory reply.</summary>
     private static OutboxMessage CreateOutbox<T>(string key, string eventType, T payloadObj, Guid eventId) => new()
     {
         Id = eventId,

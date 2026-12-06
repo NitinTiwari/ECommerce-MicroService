@@ -9,6 +9,7 @@ using Shared.Contracts.Outbox;
 
 namespace OrderService.Consumers;
 
+/// <summary>Consumes inventory replies and updates the matching order or quarantines failures.</summary>
 public class InventoryReplyConsumer : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
@@ -17,6 +18,7 @@ public class InventoryReplyConsumer : BackgroundService
     private readonly IProducer<string, string> _producer;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    /// <summary>Creates the consumer with database scope, Kafka producer, settings, and logging.</summary>
     public InventoryReplyConsumer(
         IServiceScopeFactory scopeFactory,
         IConfiguration config,
@@ -29,6 +31,7 @@ public class InventoryReplyConsumer : BackgroundService
         _producer = producer;
     }
 
+    /// <summary>Processes replies with bounded retries, sends failures to the DLQ, then commits offsets.</summary>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var consumerConfig = new ConsumerConfig
@@ -167,6 +170,7 @@ public class InventoryReplyConsumer : BackgroundService
         }
     }
 
+    /// <summary>Validates an inventory event and applies the matching order update.</summary>
     private async Task ProcessMessageAsync(string payload, Headers? headers, CancellationToken cancellationToken)
     {
         var eventType = ReadEventType(headers);
@@ -204,6 +208,7 @@ public class InventoryReplyConsumer : BackgroundService
         }
     }
 
+    /// <summary>Publishes the failed event and its diagnostic details to the DLQ topic.</summary>
     private async Task PublishDeadLetterAsync(
         string topic,
         InventoryReplyDeadLetter deadLetter,
@@ -238,12 +243,14 @@ public class InventoryReplyConsumer : BackgroundService
             delivery.TopicPartitionOffset);
     }
 
+    /// <summary>Reads the event type from the Kafka message headers.</summary>
     private static string ReadEventType(Headers? headers)
     {
         var header = headers?.FirstOrDefault(candidate => candidate.Key == "event-type");
         return header is null ? string.Empty : Encoding.UTF8.GetString(header.GetValueBytes());
     }
 
+    /// <summary>Reads the replay count header, treating missing or invalid values as zero.</summary>
     private static int ReadReplayCount(Headers? headers)
     {
         var header = headers?.FirstOrDefault(candidate => candidate.Key == "dlq-replay-count");
@@ -257,6 +264,7 @@ public class InventoryReplyConsumer : BackgroundService
             : 0;
     }
 
+    /// <summary>Confirms a pending order once for a stock-reserved event.</summary>
     private static async Task HandleStockReserved(OrderDbContext db, StockReservedEvent evt, CancellationToken ct)
     {
         if (await db.ProcessedEvents.AnyAsync(x => x.EventId == evt.EventId, ct))
@@ -272,6 +280,7 @@ public class InventoryReplyConsumer : BackgroundService
         await db.SaveChangesAsync(ct);
     }
 
+    /// <summary>Cancels a pending order once for a stock-failed event.</summary>
     private static async Task HandleStockFailed(OrderDbContext db, StockFailedEvent evt, CancellationToken ct)
     {
         if (await db.ProcessedEvents.AnyAsync(x => x.EventId == evt.EventId, ct))

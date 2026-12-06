@@ -62,11 +62,27 @@ The dashed database-to-Kafka paths represent each service's **outbox relay**. Th
 
 ### Outbox relay and transaction boundaries
 
-Each of `UserService`, `InventoryService`, and `OrderService` registers the shared `OutboxPublisherWorker<TDbContext>` as a hosted background service. API handlers save the business data and its outbox row together with EF Core in one local database save/transaction. The relay polls for unprocessed rows (up to 20 per batch), publishes each to Kafka, and then saves the row's `ProcessedOnUtc` marker. On a publish failure, the row remains pending and is retried on a later poll.
+Each of `UserService`, `InventoryService`, and `OrderService` registers the shared `OutboxPublisherWorker<TDbContext>` as a hosted background service. The worker runs inside its service process and uses that service's database context and Kafka producer. Although all three databases have an `OutboxMessages` table, there is no central worker querying them all. The generic `TDbContext` type in each registration determines which database that worker reads:
 
-This implementation does **not** use a separate relay microservice or distributed two-phase commit (2PC). It avoids the dual-write problem by committing the business change and event intent atomically in SQL Server, then publishing to Kafka asynchronously. Therefore the API can succeed before Kafka publication completes; a Kafka outage leaves the outbox row available for retry.
+| Service registration | Database table read by that worker |
+|---|---|
+| `OutboxPublisherWorker<UserDbContext>` | `UserDb.OutboxMessages` |
+| `OutboxPublisherWorker<InventoryDbContext>` | `InventoryDb.OutboxMessages` |
+| `OutboxPublisherWorker<OrderDbContext>` | `OrderDb.OutboxMessages` |
 
-The relay provides **at-least-once**, not exactly-once, delivery. If Kafka accepts a message but the service fails before its processed marker is committed, the relay can publish that message again after restart/retry. Consumers should therefore be idempotent; InventoryService and OrderService use processed-event tracking for that purpose. This protects against duplicates, but is not a cross-database/Kafka atomic transaction.
+Each service's database connection string configures its DbContext. The worker resolves that context from dependency injection, so it only queries its own database and updates those same outbox rows after publishing.
+
+### How `OutboxPublisherWorker` works
+
+1. An API handler saves the business change and its `OutboxMessage` row together in one database save. The row contains the Kafka topic, message key, event type, payload, and creation time. `ProcessedOnUtc` is initially empty, meaning the event still needs publishing.
+2. Every service's worker wakes about once per second, creates a database scope, resolves its own DbContext, and selects up to 20 unprocessed rows from that context's `OutboxMessages` table in creation-time order.
+3. For each row, it publishes the payload to the row's Kafka topic, using the row's key and adding the event type as a Kafka header. It waits for Kafka's producer result before proceeding.
+4. After Kafka confirms a publish, the worker sets `ProcessedOnUtc` and clears the row's previous error value. Once the selected rows have all been published, it saves those status changes to the database.
+5. If an operation throws, the worker logs the error and tries again on its next polling cycle. Rows whose completion marker was not saved remain eligible to be published again.
+
+This implementation does **not** use a separate relay microservice or distributed two-phase commit (2PC). The business update and event intent are saved atomically in the service's SQL database; Kafka publication happens afterward. This prevents losing the event intent when Kafka is unavailable, but it does not make the database write and Kafka publish one distributed transaction. An API may succeed before its event reaches Kafka.
+
+Delivery is **at least once**, not exactly once. The worker saves completion markers after publishing a batch. If Kafka accepted a message but a later publish in that batch fails, or the service stops before the marker is saved, a previously published message may be sent again. Consumers should therefore be idempotent; InventoryService and OrderService use processed-event tracking for that purpose. This can prevent duplicate business effects, but is not a cross-database/Kafka atomic transaction.
 
 **Patterns not currently implemented:** endpoints use EF Core DbContexts directly rather than a dedicated Repository layer. The codebase is not structured as full CQRS with separate read/write models or pipelines; it has distinct endpoints but shares the same persistence model.
 
@@ -284,6 +300,73 @@ The replay endpoint responds `202 Accepted` for a successful replay, `404 Not Fo
 | Temporary database failure processing inventory reply | Consumer retries with exponential backoff, up to 3 attempts | State is saved only if a retry succeeds | After exhaustion, publish to `inventory-events-dlq`; source offset is committed only after DLQ acknowledgement |
 | DLQ publish fails | Consumer logs Critical and stops instead of advancing the source offset | Source message remains uncommitted | Kafka will redeliver the source message when the consumer restarts |
 | Operator replays a DLQ record | Development-only POST API republishes original payload to original topic | Normal consumer applies its usual idempotency check | Replay count is bounded; a failed replay is quarantined again |
+
+### End-to-end example: customer, product, and two orders
+
+This example creates a customer, creates a product with **10 units** of stock, places a successful order for **3 units**, then places another order for **8 units**. The second order exceeds the remaining stock. These steps show which service owns each database write and which service consumes each Kafka event.
+
+#### 1. Create a customer
+
+1. The dashboard submits the name and email to `POST /api/users`. The browser request goes through `ApiGateway` to `UserService`.
+2. `UserService` validates the request, creates a `UserCreatedEvent`, and saves both the customer and its outbox row in one database save:
+   - `UserDb.Users` gets the new customer.
+   - `UserDb.OutboxMessages` gets the `UserCreatedEvent` row with `ProcessedOnUtc = NULL` (pending).
+3. The API returns `201 Created`. The dashboard refreshes its lists and selects the new customer for the order form.
+4. The UserService outbox worker reads the pending row from **UserDb only**, publishes it to Kafka topic `user-events` using the customer ID as key and `event-type=UserCreatedEvent` as a header, then saves `ProcessedOnUtc` after Kafka acknowledges it. The row stays in the table; it is marked processed, not deleted.
+5. The dashboard event-stream consumer can display the new event. No `ProcessedEvents` row is created for it: in this application, `UserCreatedEvent` has no service consumer and the dashboard only observes it.
+
+#### 2. Create a product with 10 units
+
+1. The dashboard submits the product name and initial stock to `POST /api/inventory`; the gateway routes it to `InventoryService`.
+2. `InventoryService` creates a `Product` and `ProductCreatedEvent`, then saves both together:
+   - `InventoryDb.Products` gets the product with `AvailableStock = 10`.
+   - `InventoryDb.OutboxMessages` gets a pending `ProductCreatedEvent` row.
+3. The API returns `201 Created`. The dashboard refreshes inventory and selects the product for the order form.
+4. The InventoryService outbox worker reads this row from **InventoryDb only**, publishes it to `inventory-events` with `event-type=ProductCreatedEvent`, then marks the row processed in InventoryDb after broker acknowledgement.
+5. The dashboard can display the event. **Current implementation detail:** OrderService also consumes `inventory-events`, but its reply consumer only handles `StockReservedEvent` and `StockFailedEvent`. It treats `ProductCreatedEvent` as unsupported, publishes a `DeadLetterMessage` to `inventory-events-dlq`, and commits the source offset after that publish succeeds. This DLQ entry does not mean product creation failed; the product was created successfully. It indicates that a non-reply event reached the reply consumer.
+
+#### 3. Place the first order for 3 units (enough stock)
+
+1. The dashboard submits customer ID, product ID, and quantity `3` to `POST /api/orders`. `OrderService` creates an order with status `Pending` and saves:
+   - The order in `OrderDb.Orders`.
+   - A pending `OrderCreatedEvent` row in `OrderDb.OutboxMessages`.
+2. The API returns `202 Accepted` while the order is still pending. The dashboard refreshes its order list; the status may stay Pending until the asynchronous reply arrives.
+3. The OrderService outbox worker reads from **OrderDb only**, publishes `OrderCreatedEvent` to `order-events`, then marks that outbox row processed after Kafka acknowledges it.
+4. InventoryService consumes `OrderCreatedEvent`. It checks `InventoryDb.ProcessedEvents` using that event's ID. If this is a new ID, it processes the order; if it was already recorded, it skips the duplicate work.
+5. Since 3 units are available, InventoryService reduces stock from 10 to **7**. In the same InventoryDb save it:
+   - Adds a `ProcessedEvents` row for the consumed `OrderCreatedEvent` ID.
+   - Adds a pending `StockReservedEvent` row to `InventoryDb.OutboxMessages`.
+6. After the database work succeeds, InventoryService commits the consumed `order-events` offset. Its outbox worker then publishes `StockReservedEvent` to `inventory-events` and marks that outbox row processed after Kafka acknowledges it.
+7. OrderService consumes the reply and checks `OrderDb.ProcessedEvents` using the **reply event's** ID. For a new reply, it changes the matching Pending order to **Confirmed** and saves a `ProcessedEvents` row for the `StockReservedEvent` ID in the same OrderDb save. It then commits the consumed `inventory-events` offset.
+8. The dashboard refresh/poll shows the confirmed order and stock of 7. Its Kafka event stream can show the `OrderCreatedEvent` and `StockReservedEvent` as they arrive.
+
+#### 4. Place the second order for 8 units (insufficient stock)
+
+1. The dashboard submits another order for the same product, quantity `8`. OrderService saves a new Pending order and a new pending `OrderCreatedEvent` row in `OrderDb`, then returns `202 Accepted`.
+2. The OrderService outbox worker publishes that event to `order-events` and marks its row processed after broker acknowledgement.
+3. InventoryService consumes the event and checks `InventoryDb.ProcessedEvents`. This is a new event ID, so it processes the order. The product has only 7 units, so stock remains **7**.
+4. In one InventoryDb save, it adds a `ProcessedEvents` row for this second `OrderCreatedEvent` ID and a pending `StockFailedEvent` row in `InventoryDb.OutboxMessages`, with reason `Insufficient stock`. It commits the `order-events` offset after the save succeeds.
+5. The InventoryService outbox worker publishes `StockFailedEvent` to `inventory-events` and marks its outbox row processed once Kafka acknowledges it.
+6. OrderService consumes this reply, checks `OrderDb.ProcessedEvents` using the `StockFailedEvent` ID, changes the still-pending order to **Cancelled**, stores the cancellation reason, and records the reply event ID in `OrderDb.ProcessedEvents`. It then commits the reply offset.
+7. The dashboard refresh/poll shows the cancelled order and reason. Inventory remains at 7 units.
+
+#### Database and event record summary
+
+| Database/table | Records created or changed in this example |
+|---|---|
+| `UserDb.Users` | The new customer |
+| `UserDb.OutboxMessages` | `UserCreatedEvent`; later marked processed by setting `ProcessedOnUtc` |
+| `UserDb.ProcessedEvents` | This table is not configured in UserDbContext; no service consumes `UserCreatedEvent` |
+| `InventoryDb.Products` | The new product; available stock changes from 10 to 7 on the first order and stays at 7 on the second |
+| `InventoryDb.OutboxMessages` | `ProductCreatedEvent`, `StockReservedEvent`, `StockFailedEvent`; each is marked processed after Kafka acknowledges its publish |
+| `InventoryDb.ProcessedEvents` | One row for each of the two consumed `OrderCreatedEvent` IDs |
+| `OrderDb.Orders` | First order becomes Confirmed; second becomes Cancelled with a reason |
+| `OrderDb.OutboxMessages` | One `OrderCreatedEvent` row per order; each is marked processed after Kafka acknowledges its publish |
+| `OrderDb.ProcessedEvents` | One row for the `StockReservedEvent` ID and one for the `StockFailedEvent` ID |
+
+Each service creates its configured tables when it initializes its database. `OutboxMessages` exists in all three service databases; `ProcessedEvents` exists in InventoryDb and OrderDb, but not UserDb. Rows are created later as requests and consumers run. Outbox rows remain after publishing; `ProcessedOnUtc` records that the relay published them. Consumers save `ProcessedEvents` rows alongside their business update so a redelivery can be recognized. Each worker reads and updates only its own service database; there is no shared worker scanning all three databases.
+
+The dashboard event stream is an observer, not the source of the displayed business state. It starts at the latest Kafka offsets and shows messages received while connected; the UI also refreshes users, products, and orders from the APIs. Because order processing is asynchronous, an order can appear as Pending before its final reply updates the database and dashboard.
 
 ### A. Create a customer
 

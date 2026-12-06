@@ -4,6 +4,7 @@ using Shared.Contracts.Outbox;
 using UserService.Data;
 using UserService.Endpoints;
 
+// Register UserService dependencies and its HTTP API.
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 
@@ -21,6 +22,8 @@ builder.Services.AddSingleton<IProducer<string, string>>(_ => new ProducerBuilde
 builder.Services.AddHostedService<OutboxPublisherWorker<UserDbContext>>();
 
 var app = builder.Build();
+
+// Create the local database before accepting requests.
 await using (var scope = app.Services.CreateAsyncScope())
 {
     await scope.ServiceProvider.GetRequiredService<UserDbContext>().Database.EnsureCreatedAsync();

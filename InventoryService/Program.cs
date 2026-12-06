@@ -5,6 +5,7 @@ using InventoryService.Endpoints;
 using Microsoft.EntityFrameworkCore;
 using Shared.Contracts.Outbox;
 
+// Register InventoryService dependencies and its HTTP API.
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 
@@ -23,6 +24,8 @@ builder.Services.AddHostedService<OutboxPublisherWorker<InventoryDbContext>>();
 builder.Services.AddHostedService<OrderCreatedConsumer>();
 
 var app = builder.Build();
+
+// Create the local database before accepting requests.
 await using (var scope = app.Services.CreateAsyncScope())
 {
     await scope.ServiceProvider.GetRequiredService<InventoryDbContext>().Database.EnsureCreatedAsync();

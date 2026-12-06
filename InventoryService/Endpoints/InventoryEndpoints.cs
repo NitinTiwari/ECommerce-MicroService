@@ -7,22 +7,30 @@ using Shared.Contracts.Outbox;
 
 namespace InventoryService.Endpoints;
 
+/// <summary>Contains the name and starting quantity for a new product.</summary>
 public sealed record CreateProductRequest(string Name, int InitialStock);
+
+/// <summary>Contains the quantity to add to a product's available stock.</summary>
 public sealed record AddStockRequest(int Quantity);
 
+/// <summary>Maps the HTTP routes for reading products and changing stock.</summary>
 public static class InventoryEndpoints
 {
+    /// <summary>Registers the inventory API routes on the application.</summary>
     public static void MapInventoryEndpoints(this WebApplication app)
     {
+        // Return products in name order without tracking read-only entities.
         app.MapGet("/api/inventory", async (InventoryDbContext db, CancellationToken cancellationToken) =>
             Results.Ok(await db.Products.AsNoTracking().OrderBy(product => product.Name).ToListAsync(cancellationToken)));
 
+        // Find one product by ID, returning 404 when it does not exist.
         app.MapGet("/api/inventory/{id:guid}", async (Guid id, InventoryDbContext db, CancellationToken cancellationToken) =>
         {
             var product = await db.Products.AsNoTracking().FirstOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
             return product is null ? Results.NotFound() : Results.Ok(product);
         });
 
+        // Save the new product and its creation event in the same database operation.
         app.MapPost("/api/inventory", async (CreateProductRequest request, InventoryDbContext db, CancellationToken cancellationToken) =>
         {
             if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Length > 200 || request.InitialStock < 0)
@@ -57,6 +65,7 @@ public static class InventoryEndpoints
             return Results.Created($"/api/inventory/{product.Id}", product);
         });
 
+        // Add stock safely and report conflicts if another request changed it concurrently.
         app.MapPost("/api/inventory/{id:guid}/stock", async (Guid id, AddStockRequest request, InventoryDbContext db, CancellationToken cancellationToken) =>
         {
             if (request.Quantity <= 0)

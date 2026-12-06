@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Shared.Contracts.Outbox;
 
+/// <summary>Polls the service database and publishes unprocessed outbox rows to Kafka.</summary>
 public class OutboxPublisherWorker<TDbContext> : BackgroundService
     where TDbContext : DbContext
 {
@@ -14,6 +15,7 @@ public class OutboxPublisherWorker<TDbContext> : BackgroundService
     private readonly IProducer<string, string> _producer;
     private readonly ILogger<OutboxPublisherWorker<TDbContext>> _logger;
 
+    /// <summary>Creates a worker using the service's database scope and Kafka producer.</summary>
     public OutboxPublisherWorker(
         IServiceScopeFactory scopeFactory,
         IProducer<string, string> producer,
@@ -24,6 +26,7 @@ public class OutboxPublisherWorker<TDbContext> : BackgroundService
         _logger = logger;
     }
 
+    /// <summary>Publishes pending rows, then marks each successfully published row as processed.</summary>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)

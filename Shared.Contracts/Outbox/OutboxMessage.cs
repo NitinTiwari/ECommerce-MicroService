@@ -1,5 +1,6 @@
 ﻿namespace Shared.Contracts.Outbox;
 
+/// <summary>Stores an event in the service database until the outbox worker publishes it.</summary>
 public class OutboxMessage
 {
     public Guid Id { get; set; }

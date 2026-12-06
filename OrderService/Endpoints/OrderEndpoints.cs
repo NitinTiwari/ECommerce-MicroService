@@ -7,15 +7,20 @@ using Shared.Contracts.Outbox;
 
 namespace OrderService.Endpoints;
 
+/// <summary>Contains the customer, product, and quantity needed to create an order.</summary>
 public record CreateOrderRequest(Guid UserId, Guid ProductId, int Quantity);
 
+/// <summary>Maps the HTTP routes for creating and reading orders.</summary>
 public static class OrderEndpoints
 {
+    /// <summary>Registers the order API routes on the application.</summary>
     public static void MapOrderEndpoints(this WebApplication app)
     {
+        // Return recent orders without tracking read-only entities.
         app.MapGet("/api/orders", async (OrderDbContext db, CancellationToken cancellationToken) =>
             Results.Ok(await db.Orders.AsNoTracking().OrderByDescending(order => order.CreatedAtUtc).ToListAsync(cancellationToken)));
 
+        // Save the pending order and its event together; the outbox worker publishes it later.
         app.MapPost("/api/orders", async (CreateOrderRequest req, OrderDbContext db, CancellationToken cancellationToken) =>
         {
             if (req.UserId == Guid.Empty || req.ProductId == Guid.Empty || req.Quantity <= 0)
@@ -62,6 +67,7 @@ public static class OrderEndpoints
             return Results.Accepted($"/api/orders/{order.Id}", new { order.Id, Status = order.Status.ToString() });
         });
 
+        // Return the order's current status and cancellation reason, if present.
         app.MapGet("/api/orders/{id:guid}", async (Guid id, OrderDbContext db, CancellationToken cancellationToken) =>
         {
             var order = await db.Orders.AsNoTracking().FirstOrDefaultAsync(o => o.Id == id, cancellationToken);

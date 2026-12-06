@@ -4,6 +4,7 @@ using Confluent.Kafka.Admin;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Create configured Kafka topics before the dashboard starts consuming them.
 var bootstrapServers = builder.Configuration["Kafka:BootstrapServers"]
     ?? throw new InvalidOperationException("Kafka:BootstrapServers is required.");
 var topics = builder.Configuration.GetSection("Kafka:Topics").Get<string[]>()
@@ -17,6 +18,7 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
 
+// Streams new Kafka messages to the browser using server-sent events.
 app.MapGet("/api/events/stream", async (HttpContext context, IConfiguration configuration, ILogger<Program> logger) =>
 {
     var streamBootstrapServers = configuration["Kafka:BootstrapServers"]
@@ -83,6 +85,7 @@ app.MapGet("/api/events/stream", async (HttpContext context, IConfiguration conf
 
 app.Run();
 
+/// <summary>Creates configured topics that do not already exist.</summary>
 static async Task EnsureTopicsExistAsync(string bootstrapServers, string[] topics)
 {
     if (topics.Length == 0)

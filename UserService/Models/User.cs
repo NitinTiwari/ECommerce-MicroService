@@ -1,5 +1,6 @@
 ﻿namespace UserService.Models;
 
+/// <summary>Represents a customer stored by UserService.</summary>
 public class User
 {
     public Guid Id { get; set; }

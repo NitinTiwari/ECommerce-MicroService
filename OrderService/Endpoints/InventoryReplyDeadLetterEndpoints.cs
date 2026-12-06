@@ -5,14 +5,17 @@ using OrderService.Consumers;
 
 namespace OrderService.Endpoints;
 
+/// <summary>Maps Development-only endpoints for inspecting and replaying inventory DLQ messages.</summary>
 public static class InventoryReplyDeadLetterEndpoints
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    /// <summary>Registers the DLQ list and replay routes.</summary>
     public static void MapInventoryReplyDeadLetterEndpoints(this WebApplication app)
     {
         var group = app.MapGroup("/api/admin/inventory-events/dlq");
 
+        // Read a bounded number of DLQ messages for dashboard inspection.
         group.MapGet("", (int? limit, IConfiguration configuration) =>
         {
             var maximum = Math.Clamp(limit ?? 50, 1, 200);
@@ -72,6 +75,7 @@ public static class InventoryReplyDeadLetterEndpoints
             return Results.Ok(messages.OrderByDescending(message => message.DeadLetteredAtUtc).ToArray());
         });
 
+        // Republish the selected DLQ record to its original Kafka topic.
         group.MapPost("/{partition:int}/{offset:long}/replay", async (
             int partition,
             long offset,
@@ -139,9 +143,11 @@ public static class InventoryReplyDeadLetterEndpoints
         });
     }
 
+    /// <summary>Gets the configured DLQ topic or its local default.</summary>
     private static string GetDeadLetterTopic(IConfiguration configuration) =>
         configuration["Kafka:Topics:InventoryEventsDeadLetter"] ?? "inventory-events-dlq";
 
+    /// <summary>Creates a non-committing consumer used to read specific DLQ offsets.</summary>
     private static ConsumerConfig CreateConsumerConfig(IConfiguration configuration) => new()
     {
         BootstrapServers = configuration["Kafka:BootstrapServers"]
@@ -151,6 +157,7 @@ public static class InventoryReplyDeadLetterEndpoints
         EnableAutoCommit = false
     };
 
+    /// <summary>Shapes DLQ data returned to the dashboard list.</summary>
     private sealed record DeadLetterListItem(
         int Partition,
         long Offset,
@@ -166,6 +173,7 @@ public static class InventoryReplyDeadLetterEndpoints
         int ReplayCount,
         DateTime DeadLetteredAtUtc);
 
+    /// <summary>Describes where a replayed event was published.</summary>
     private sealed record ReplayResult(
         string Topic,
         int Partition,

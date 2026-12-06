@@ -3,12 +3,14 @@
   const byId = (id) => document.getElementById(id);
   const state = { users: [], products: [], orders: [], events: [], deadLetters: [], toastTimer: null };
 
+  // Escapes values before inserting them into HTML.
   function escapeHtml(value) {
     return String(value ?? "").replace(/[&<>"']/g, (character) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
     })[character]);
   }
 
+  // Sends an API request and turns unsuccessful responses into readable errors.
   async function api(path, options = {}) {
     const response = await fetch(`${API_BASE}${path}`, {
       ...options,
@@ -26,6 +28,7 @@
     return data;
   }
 
+  // Shows a temporary success or error message.
   function showToast(message, isError = false) {
     const toast = byId("toast");
     toast.textContent = message;
@@ -35,12 +38,14 @@
     state.toastTimer = setTimeout(() => toast.classList.remove("show"), 3600);
   }
 
+  // Updates a connection indicator and its status text.
   function markConnection(id, statusId, isUp, text) {
     byId(id).className = `status-dot ${isUp ? "up" : "down"}`;
     byId(statusId).textContent = text;
     byId(statusId).style.color = isUp ? "var(--green)" : "var(--red)";
   }
 
+  // Checks gateway health and updates the dashboard indicator.
   async function checkGateway() {
     try {
       await api("/health");
@@ -51,6 +56,7 @@
     }
   }
 
+  // Rebuilds a dropdown while keeping its current selection when possible.
   function updateSelect(select, placeholder, items, getValue, getLabel) {
     const selected = select.value;
     select.innerHTML = `<option value="">${placeholder}</option>` + items.map((item) =>
@@ -59,6 +65,7 @@
     if (items.some((item) => String(getValue(item)) === selected)) select.value = selected;
   }
 
+  // Renders products and refreshes the product dropdowns.
   function renderInventory() {
     byId("product-count").textContent = state.products.length;
     byId("inventory-table").innerHTML = state.products.length ? state.products.map((product) => `
@@ -70,6 +77,7 @@
     updateSelect(byId("order-product"), "Select product", state.products, (p) => p.id, (p) => `${p.name} · ${p.availableStock} available`);
   }
 
+  // Renders customer choices for order creation.
   function renderUsers() {
     byId("user-count").textContent = state.users.length;
     updateSelect(byId("order-user"), "Select customer", state.users, (u) => u.id, (u) => `${u.fullName} · ${u.email}`);
@@ -78,6 +86,7 @@
       : "Create a customer before placing an order";
   }
 
+  // Converts the API's order status value into display text.
   function statusLabel(status) {
     if (status === 0 || status === "0") return "Pending";
     if (status === 1 || status === "1") return "Confirmed";
@@ -85,6 +94,7 @@
     return String(status ?? "Pending");
   }
 
+  // Maps an order status to its visual style.
   function statusClass(status) {
     const normalized = statusLabel(status).toLowerCase();
     if (normalized.includes("confirm")) return "confirmed";
@@ -92,6 +102,7 @@
     return "pending";
   }
 
+  // Renders recent orders and their current status.
   function renderOrders() {
     byId("order-count").textContent = state.orders.length;
     byId("orders-table").innerHTML = state.orders.length ? state.orders.slice(0, 20).map((order) => {
@@ -102,6 +113,7 @@
     }).join("") : '<tr><td colspan="3" class="empty">No orders yet. Place one to watch the flow.</td></tr>';
   }
 
+  // Reloads users, products, and orders, then updates their views.
   async function refreshData(showErrors = false) {
     const results = await Promise.allSettled([
       api("/api/users"), api("/api/inventory"), api("/api/orders")
@@ -116,6 +128,7 @@
     renderOrders();
   }
 
+  // Submits a form, shows the result, and refreshes dashboard data.
   async function submitForm(form, path, body, successMessage, reset = true) {
     const button = form.querySelector("button[type=submit]");
     button.disabled = true;
@@ -182,6 +195,7 @@
   byId("refresh-button").addEventListener("click", () => refreshData(true));
   byId("dlq-refresh-button").addEventListener("click", () => refreshDeadLetters(true));
 
+  // Renders quarantined inventory replies and their replay controls.
   function renderDeadLetters() {
     byId("dlq-count").textContent = `${state.deadLetters.length} message${state.deadLetters.length === 1 ? "" : "s"} · replay limit applies per record`;
     const list = byId("dlq-list");
@@ -201,6 +215,7 @@
       </article>`).join("");
   }
 
+  // Loads recent DLQ records from the OrderService admin API.
   async function refreshDeadLetters(showErrors = false) {
     try {
       const messages = await api("/api/admin/inventory-events/dlq?limit=100");
@@ -226,6 +241,7 @@
     }
   });
 
+  // Adds a Kafka event to the top of the live event list.
   function addEvent(event) {
     state.events.unshift(event);
     state.events = state.events.slice(0, 60);
@@ -245,6 +261,7 @@
     list.prepend(card);
   }
 
+  // Opens the server-sent event stream and tracks reconnect state.
   function connectEventStream() {
     const streamState = byId("stream-state");
     const source = new EventSource("/api/events/stream");

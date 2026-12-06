@@ -2,11 +2,13 @@ using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Allow the dashboard's configured origin to call the gateway.
 builder.Services.AddCors(options => options.AddPolicy("Dashboard", policy =>
     policy.WithOrigins(builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [])
         .AllowAnyHeader()
         .AllowAnyMethod()));
 
+// Give each client IP its own request bucket; do not rate-limit health checks.
 builder.Services.AddRateLimiter(options =>
 {
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
@@ -21,7 +23,6 @@ builder.Services.AddRateLimiter(options =>
             TokensPerPeriod = 60,
             ReplenishmentPeriod = TimeSpan.FromMinutes(1),
             AutoReplenishment = true,
-            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
             QueueLimit = 0
         });
     });
@@ -42,6 +43,7 @@ builder.Services.AddReverseProxy()
 
 var app = builder.Build();
 
+// Apply CORS and rate limiting before routing requests through YARP.
 app.UseCors("Dashboard");
 app.UseRateLimiter();
 app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
