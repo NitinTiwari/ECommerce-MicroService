@@ -5,7 +5,3 @@ Accept: application/json
 
 ###
 
-GET {{ApiGateway_HostAddress}}/weatherforecast/
-Accept: application/json
-
-###

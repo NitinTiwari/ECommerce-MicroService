@@ -1,9 +1,16 @@
 <Solution>
+  <Project Path="ApiGateway.Tests/ApiGateway.Tests.csproj" />
   <Project Path="ApiGateway/ApiGateway.csproj" />
+  <Project Path="ECommerceDashboard.Tests/ECommerceDashboard.Tests.csproj" />
   <Project Path="ECommerceDashboard/ECommerceDashboard.csproj" />
+  <Project Path="InventoryService.Tests/InventoryService.Tests.csproj" />
   <Project Path="InventoryService/InventoryService.csproj" />
+  <Project Path="OrderService.Tests/OrderService.Tests.csproj" />
   <Project Path="OrderService/OrderService.csproj" />
+  <Project Path="Payment.Tests/Payment.Tests.csproj" />
   <Project Path="Payment/Payment.csproj" />
+  <Project Path="Shared.Contracts.Tests/Shared.Contracts.Tests.csproj" />
   <Project Path="Shared.Contracts/Shared.Contracts.csproj" />
+  <Project Path="UserService.Tests/UserService.Tests.csproj" />
   <Project Path="UserService/UserService.csproj" />
 </Solution>
