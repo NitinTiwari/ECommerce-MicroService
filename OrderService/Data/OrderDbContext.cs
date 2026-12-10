@@ -14,10 +14,19 @@ public class OrderDbContext : DbContext
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
     public DbSet<ProcessedEvent> ProcessedEvents => Set<ProcessedEvent>();
 
-    /// <summary>Sets the processed-event primary key and outbox lookup index.</summary>
+    /// <summary>Sets order money precision and event/outbox indexes.</summary>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        modelBuilder.Entity<ProcessedEvent>().HasKey(x => x.EventId);
-        modelBuilder.Entity<OutboxMessage>().HasIndex(x => x.ProcessedOnUtc);
+        modelBuilder.Entity<Order>(entity =>
+        {
+            entity.HasKey(order => order.Id);
+            entity.Property(order => order.TotalAmount).HasPrecision(18, 2);
+            entity.Property(order => order.RefundedAmount).HasPrecision(18, 2);
+            entity.Property(order => order.PaymentStatus).HasMaxLength(30).IsRequired();
+            entity.Property(order => order.CancellationReason).HasMaxLength(500);
+        });
+
+        modelBuilder.Entity<ProcessedEvent>().HasKey(processedEvent => processedEvent.EventId);
+        modelBuilder.Entity<OutboxMessage>().HasIndex(message => message.ProcessedOnUtc);
     }
 }

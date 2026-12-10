@@ -183,9 +183,10 @@ public class InventoryReplyConsumer : BackgroundService
             {
                 var evt = JsonSerializer.Deserialize<StockReservedEvent>(payload, JsonOptions)
                     ?? throw new InvalidDataException("StockReservedEvent payload was empty.");
-                if (evt.EventId == Guid.Empty || evt.OrderId == Guid.Empty || evt.ProductId == Guid.Empty || evt.Quantity <= 0)
+                if (evt.EventId == Guid.Empty || evt.OrderId == Guid.Empty || evt.ProductId == Guid.Empty ||
+                    evt.Quantity <= 0 || evt.UnitPrice <= 0 || decimal.Round(evt.UnitPrice, 2) != evt.UnitPrice)
                 {
-                    throw new InvalidDataException("StockReservedEvent contains an empty ID or non-positive quantity.");
+                    throw new InvalidDataException("StockReservedEvent contains an empty ID or invalid quantity/price.");
                 }
 
                 await HandleStockReserved(db, evt, cancellationToken);
@@ -201,6 +202,15 @@ public class InventoryReplyConsumer : BackgroundService
                 }
 
                 await HandleStockFailed(db, evt, cancellationToken);
+                break;
+            }
+            case nameof(StockReleasedEvent):
+            {
+                var evt = JsonSerializer.Deserialize<StockReleasedEvent>(payload, JsonOptions)
+                    ?? throw new InvalidDataException("StockReleasedEvent payload was empty.");
+                if (evt.EventId == Guid.Empty || evt.OrderId == Guid.Empty || evt.ProductId == Guid.Empty || evt.Quantity <= 0)
+                    throw new InvalidDataException("StockReleasedEvent contains an invalid identifier or quantity.");
+                await HandleStockReleased(db, evt, cancellationToken);
                 break;
             }
             default:
@@ -264,17 +274,40 @@ public class InventoryReplyConsumer : BackgroundService
             : 0;
     }
 
-    /// <summary>Confirms a pending order once for a stock-reserved event.</summary>
+    /// <summary>Starts wallet payment after stock is reserved and its catalog price is known.</summary>
     private static async Task HandleStockReserved(OrderDbContext db, StockReservedEvent evt, CancellationToken ct)
     {
-        if (await db.ProcessedEvents.AnyAsync(x => x.EventId == evt.EventId, ct))
+        if (await db.ProcessedEvents.AnyAsync(item => item.EventId == evt.EventId, ct))
             return;
 
-        var order = await db.Orders.FirstOrDefaultAsync(o => o.Id == evt.OrderId, ct);
-        if (order != null && order.Status == OrderStatus.Pending)
+        var order = await db.Orders.FirstOrDefaultAsync(item => item.Id == evt.OrderId, ct);
+        if (order is not null && order.Status == OrderStatus.Pending)
         {
-            order.Status = OrderStatus.Confirmed;
+            order.TotalAmount = checked(evt.UnitPrice * order.Quantity);
+            order.PaymentStatus = "Pending";
+            order.Status = OrderStatus.PaymentPending;
+            var paymentRequest = new PaymentRequestedEvent(
+                Guid.NewGuid(), DateTime.UtcNow, order.Id, order.UserId, order.PaymentMethodId, order.TotalAmount);
+            db.OutboxMessages.Add(new OutboxMessage
+            {
+                Id = paymentRequest.EventId,
+                Topic = "payment-requests",
+                Key = order.Id.ToString(),
+                EventType = nameof(PaymentRequestedEvent),
+                Payload = JsonSerializer.Serialize(paymentRequest),
+                OccurredOnUtc = paymentRequest.OccurredOnUtc
+            });
         }
+
+        db.ProcessedEvents.Add(new ProcessedEvent { EventId = evt.EventId, ProcessedOnUtc = DateTime.UtcNow });
+        await db.SaveChangesAsync(ct);
+    }
+
+    /// <summary>Records a stock-release confirmation once without changing the payment-failed order state.</summary>
+    private static async Task HandleStockReleased(OrderDbContext db, StockReleasedEvent evt, CancellationToken ct)
+    {
+        if (await db.ProcessedEvents.AnyAsync(item => item.EventId == evt.EventId, ct))
+            return;
 
         db.ProcessedEvents.Add(new ProcessedEvent { EventId = evt.EventId, ProcessedOnUtc = DateTime.UtcNow });
         await db.SaveChangesAsync(ct);

@@ -3,7 +3,8 @@
 :root{color-scheme:light;--bg:#eaf3ff;--panel:#fff;--panel2:#f5f9ff;--line:#cbdcf1;--text:#142b49;--muted:#54708f;--faint:#7188a5;--cyan:#0879c9;--violet:#526de0;--green:#168451;--amber:#a56505;--red:#c13e50}
 body{background:radial-gradient(ellipse at 18% -10%,#d1e5ff 0,transparent 48%),var(--bg);color:var(--text)}
 .topbar{background:#2563c7;border-bottom-color:#1d56b5;color:#fff;box-shadow:0 3px 14px #174b8b20}
-.brand-mark{background:#ffffff20;border-color:#ffffff55;color:#fff}.brand-mark span{color:#d7e8ff}.brand small{color:#d1e3ff}.environment{color:#e2eeff}.kafka-link{color:#fff;border-color:#ffffff65}.kafka-link:hover{background:#ffffff1a}
+.brand-mark{background:#ffffff20;border-color:#ffffff55;color:#fff}.brand-mark span{color:#d7e8ff}.brand small{color:#d1e3ff}.environment{color:#e2eeff}.kafka-link{color:#fff;border-color:#ffffff65}.kafka-link:hover{background:#ffffff1a}.logout-button{background:transparent;cursor:pointer}
+
 .intro p{color:var(--muted)}.eyebrow,.panel-caption,.metric-label{color:#5d789a}
 .connection-card{background:#fff;border-color:var(--line);box-shadow:0 5px 16px #2c5c8e0b}.connection-row{color:#35516f}.connection-foot{color:#7188a5}.connection-foot code{color:#35516f}
 .metric-card{background:linear-gradient(130deg,#fff,#f4f8ff);box-shadow:0 5px 15px #2b5b8d0b}.metric-note{color:#7188a5}.metric-icon.violet{background:#526de018}.metric-icon.cyan{background:#0879c918}.metric-icon.amber{background:#bd790e18}.metric-icon.green{background:#16845118}

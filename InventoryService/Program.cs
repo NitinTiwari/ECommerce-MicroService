@@ -22,13 +22,19 @@ builder.Services.AddSingleton<IProducer<string, string>>(_ => new ProducerBuilde
 }).Build());
 builder.Services.AddHostedService<OutboxPublisherWorker<InventoryDbContext>>();
 builder.Services.AddHostedService<OrderCreatedConsumer>();
+builder.Services.AddHostedService<StockReleaseConsumer>();
 
 var app = builder.Build();
 
 // Create the local database before accepting requests.
 await using (var scope = app.Services.CreateAsyncScope())
 {
-    await scope.ServiceProvider.GetRequiredService<InventoryDbContext>().Database.EnsureCreatedAsync();
+    var db = scope.ServiceProvider.GetRequiredService<InventoryDbContext>();
+    await db.Database.EnsureCreatedAsync();
+    await db.Database.ExecuteSqlRawAsync("""
+        IF COL_LENGTH('dbo.Products', 'UnitPrice') IS NULL
+            ALTER TABLE dbo.Products ADD UnitPrice decimal(18,2) NOT NULL CONSTRAINT DF_Products_UnitPrice DEFAULT (0);
+        """);
 }
 if (app.Environment.IsDevelopment())
 {

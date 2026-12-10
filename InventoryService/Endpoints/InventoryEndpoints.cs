@@ -7,11 +7,14 @@ using Shared.Contracts.Outbox;
 
 namespace InventoryService.Endpoints;
 
-/// <summary>Contains the name and starting quantity for a new product.</summary>
-public sealed record CreateProductRequest(string Name, int InitialStock);
+/// <summary>Contains the name, price, and starting quantity for a new product.</summary>
+public sealed record CreateProductRequest(string Name, decimal UnitPrice, int InitialStock);
 
 /// <summary>Contains the quantity to add to a product's available stock.</summary>
 public sealed record AddStockRequest(int Quantity);
+
+/// <summary>Contains a valid unit price for an existing product.</summary>
+public sealed record UpdateProductPriceRequest(decimal UnitPrice);
 
 /// <summary>Maps the HTTP routes for reading products and changing stock.</summary>
 public static class InventoryEndpoints
@@ -33,22 +36,32 @@ public static class InventoryEndpoints
         // Save the new product and its creation event in the same database operation.
         app.MapPost("/api/inventory", async (CreateProductRequest request, InventoryDbContext db, CancellationToken cancellationToken) =>
         {
-            if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Length > 200 || request.InitialStock < 0)
+            if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Length > 200 ||
+                request.UnitPrice <= 0 || request.UnitPrice > 1_000_000 || decimal.Round(request.UnitPrice, 2) != request.UnitPrice ||
+                request.InitialStock < 0)
             {
                 return Results.ValidationProblem(new Dictionary<string, string[]>
                 {
                     [nameof(request.Name)] = string.IsNullOrWhiteSpace(request.Name) || request.Name.Length > 200 ? ["Name is required and must be at most 200 characters."] : [],
+                    [nameof(request.UnitPrice)] = request.UnitPrice <= 0 || request.UnitPrice > 1_000_000 || decimal.Round(request.UnitPrice, 2) != request.UnitPrice ? ["Price must be greater than zero, no more than 1,000,000, and have at most two decimal places."] : [],
                     [nameof(request.InitialStock)] = request.InitialStock < 0 ? ["Initial stock cannot be negative."] : []
                 }.Where(entry => entry.Value.Length > 0).ToDictionary(entry => entry.Key, entry => entry.Value));
             }
 
-            var product = new Product { Id = Guid.NewGuid(), Name = request.Name.Trim(), AvailableStock = request.InitialStock };
+            var product = new Product
+            {
+                Id = Guid.NewGuid(),
+                Name = request.Name.Trim(),
+                UnitPrice = request.UnitPrice,
+                AvailableStock = request.InitialStock
+            };
             var productCreated = new ProductCreatedEvent(
                 EventId: Guid.NewGuid(),
                 OccurredOnUtc: DateTime.UtcNow,
                 ProductId: product.Id,
                 Name: product.Name,
-                InitialStock: product.AvailableStock);
+                InitialStock: product.AvailableStock,
+                UnitPrice: product.UnitPrice);
             var outboxMessage = new OutboxMessage
             {
                 Id = productCreated.EventId,
@@ -63,6 +76,32 @@ public static class InventoryEndpoints
             db.OutboxMessages.Add(outboxMessage);
             await db.SaveChangesAsync(cancellationToken);
             return Results.Created($"/api/inventory/{product.Id}", product);
+        });
+
+        // Update the catalog price used by future order payment requests.
+        app.MapPut("/api/inventory/{id:guid}/price", async (Guid id, UpdateProductPriceRequest request, InventoryDbContext db, CancellationToken cancellationToken) =>
+        {
+            if (request.UnitPrice <= 0 || request.UnitPrice > 1_000_000 || decimal.Round(request.UnitPrice, 2) != request.UnitPrice)
+            {
+                return Results.ValidationProblem(new Dictionary<string, string[]>
+                {
+                    [nameof(request.UnitPrice)] = ["Price must be greater than zero, no more than 1,000,000, and have at most two decimal places."]
+                });
+            }
+
+            var product = await db.Products.FirstOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
+            if (product is null) return Results.NotFound();
+            product.UnitPrice = request.UnitPrice;
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                return Results.Conflict(new { message = "Product changed concurrently. Refresh and retry." });
+            }
+
+            return Results.Ok(product);
         });
 
         // Add stock safely and report conflicts if another request changed it concurrently.

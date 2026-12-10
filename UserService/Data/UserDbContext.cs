@@ -21,6 +21,7 @@ public class UserDbContext : DbContext
             entity.HasKey(user => user.Id);
             entity.Property(user => user.FullName).IsRequired().HasMaxLength(200);
             entity.Property(user => user.Email).IsRequired().HasMaxLength(320);
+            entity.Property(user => user.PasswordHash).HasMaxLength(500);
             entity.HasIndex(user => user.Email).IsUnique();
         });
 

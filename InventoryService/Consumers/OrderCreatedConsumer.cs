@@ -83,6 +83,11 @@ public class OrderCreatedConsumer : BackgroundService
             var failedEvt = new StockFailedEvent(Guid.NewGuid(), DateTime.UtcNow, evt.OrderId, "Product not found");
             replyOutbox = CreateOutbox(evt.OrderId.ToString(), nameof(StockFailedEvent), failedEvt, failedEvt.EventId);
         }
+        else if (product.UnitPrice <= 0)
+        {
+            var failedEvt = new StockFailedEvent(Guid.NewGuid(), DateTime.UtcNow, evt.OrderId, "Product price is not configured");
+            replyOutbox = CreateOutbox(evt.OrderId.ToString(), nameof(StockFailedEvent), failedEvt, failedEvt.EventId);
+        }
         else if (product.AvailableStock < evt.Quantity)
         {
             var failedEvt = new StockFailedEvent(Guid.NewGuid(), DateTime.UtcNow, evt.OrderId, "Insufficient stock");
@@ -93,7 +98,7 @@ public class OrderCreatedConsumer : BackgroundService
             product.AvailableStock -= evt.Quantity;
 
             var reservedEvt = new StockReservedEvent(
-                Guid.NewGuid(), DateTime.UtcNow, evt.OrderId, evt.ProductId, evt.Quantity);
+                Guid.NewGuid(), DateTime.UtcNow, evt.OrderId, evt.ProductId, evt.Quantity, product.UnitPrice);
 
             replyOutbox = CreateOutbox(evt.OrderId.ToString(), nameof(StockReservedEvent), reservedEvt, reservedEvt.EventId);
         }

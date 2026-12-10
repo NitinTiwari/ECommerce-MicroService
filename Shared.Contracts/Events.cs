@@ -14,10 +14,68 @@ public record OrderCreatedEvent(
     Guid OrderId,
     Guid UserId,
     Guid ProductId,
-    int Quantity) : IIntegrationEvent;
+    int Quantity,
+    Guid? PaymentMethodId) : IIntegrationEvent;
 
 /// <summary>Confirms that stock was reserved for an order.</summary>
 public record StockReservedEvent(
+    Guid EventId,
+    DateTime OccurredOnUtc,
+    Guid OrderId,
+    Guid ProductId,
+    int Quantity,
+    decimal UnitPrice) : IIntegrationEvent;
+
+/// <summary>Requests a wallet debit after inventory has reserved an order.</summary>
+public record PaymentRequestedEvent(
+    Guid EventId,
+    DateTime OccurredOnUtc,
+    Guid OrderId,
+    Guid UserId,
+    Guid? PaymentMethodId,
+    decimal Amount) : IIntegrationEvent;
+
+/// <summary>Confirms a successful wallet debit to OrderService.</summary>
+public record PaymentSucceededEvent(
+    Guid EventId,
+    DateTime OccurredOnUtc,
+    Guid PaymentId,
+    Guid OrderId,
+    Guid UserId,
+    decimal Amount) : IIntegrationEvent;
+
+/// <summary>Reports a declined wallet payment to OrderService.</summary>
+public record PaymentFailedEvent(
+    Guid EventId,
+    DateTime OccurredOnUtc,
+    Guid PaymentId,
+    Guid OrderId,
+    Guid UserId,
+    decimal Amount,
+    string Reason) : IIntegrationEvent;
+
+/// <summary>Reports a completed partial or full refund to OrderService.</summary>
+public record PaymentRefundedEvent(
+    Guid EventId,
+    DateTime OccurredOnUtc,
+    Guid PaymentId,
+    Guid OrderId,
+    Guid UserId,
+    decimal RefundAmount,
+    decimal TotalRefundedAmount,
+    decimal PaymentAmount,
+    string PaymentStatus) : IIntegrationEvent;
+
+/// <summary>Asks InventoryService to return stock after a declined payment.</summary>
+public record StockReleaseRequestedEvent(
+    Guid EventId,
+    DateTime OccurredOnUtc,
+    Guid OrderId,
+    Guid ProductId,
+    int Quantity) : IIntegrationEvent;
+
+/// <summary>Confirms stock was returned after a declined payment.</summary>
+public record StockReleasedEvent(
     Guid EventId,
     DateTime OccurredOnUtc,
     Guid OrderId,
@@ -45,5 +103,6 @@ public record ProductCreatedEvent(
     DateTime OccurredOnUtc,
     Guid ProductId,
     string Name,
-    int InitialStock) : IIntegrationEvent;
+    int InitialStock,
+    decimal UnitPrice) : IIntegrationEvent;
 

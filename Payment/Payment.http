@@ -1,0 +1,22 @@
+@Payment_HostAddress = http://localhost:5279
+@AccessToken = replace-with-a-customer-jwt
+
+GET {{Payment_HostAddress}}/health
+
+### Get wallet balance
+GET {{Payment_HostAddress}}/api/wallet
+Authorization: Bearer {{AccessToken}}
+
+### List saved wallet payment methods
+GET {{Payment_HostAddress}}/api/payments/methods
+Authorization: Bearer {{AccessToken}}
+
+### Add demo-only wallet funds; provide Idempotency-Key
+POST {{Payment_HostAddress}}/api/wallet/top-up
+Authorization: Bearer {{AccessToken}}
+Idempotency-Key: demo-top-up-001
+Content-Type: application/json
+
+{
+  "amount": 100.00
+}

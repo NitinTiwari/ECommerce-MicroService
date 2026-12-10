@@ -1,4 +1,5 @@
-﻿using System.Text.Json;
+﻿using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using OrderService.Data;
 using OrderService.Models;
@@ -7,50 +8,53 @@ using Shared.Contracts.Outbox;
 
 namespace OrderService.Endpoints;
 
-/// <summary>Contains the customer, product, and quantity needed to create an order.</summary>
-public record CreateOrderRequest(Guid UserId, Guid ProductId, int Quantity);
+/// <summary>Contains product, quantity, and optional saved wallet method for checkout.</summary>
+public sealed record CreateOrderRequest(Guid ProductId, int Quantity, Guid? PaymentMethodId);
 
-/// <summary>Maps the HTTP routes for creating and reading orders.</summary>
+/// <summary>Maps customer-owned order creation and status routes.</summary>
 public static class OrderEndpoints
 {
-    /// <summary>Registers the order API routes on the application.</summary>
+    /// <summary>Registers JWT-protected order routes and scopes every query to the token subject.</summary>
     public static void MapOrderEndpoints(this WebApplication app)
     {
-        // Return recent orders without tracking read-only entities.
-        app.MapGet("/api/orders", async (OrderDbContext db, CancellationToken cancellationToken) =>
-            Results.Ok(await db.Orders.AsNoTracking().OrderByDescending(order => order.CreatedAtUtc).ToListAsync(cancellationToken)));
+        var orders = app.MapGroup("/api/orders").RequireAuthorization();
 
-        // Save the pending order and its event together; the outbox worker publishes it later.
-        app.MapPost("/api/orders", async (CreateOrderRequest req, OrderDbContext db, CancellationToken cancellationToken) =>
+        orders.MapGet("", async (ClaimsPrincipal principal, OrderDbContext db, CancellationToken ct) =>
         {
-            if (req.UserId == Guid.Empty || req.ProductId == Guid.Empty || req.Quantity <= 0)
+            if (!TryGetUserId(principal, out var userId)) return Results.Unauthorized();
+            var customerOrders = await db.Orders.AsNoTracking()
+                .Where(order => order.UserId == userId)
+                .OrderByDescending(order => order.CreatedAtUtc)
+                .ToListAsync(ct);
+            return Results.Ok(customerOrders);
+        });
+
+        orders.MapPost("", async (CreateOrderRequest request, ClaimsPrincipal principal,
+            OrderDbContext db, CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId)) return Results.Unauthorized();
+            if (request.ProductId == Guid.Empty || request.Quantity <= 0)
             {
                 return Results.ValidationProblem(new Dictionary<string, string[]>
                 {
-                    [nameof(req.UserId)] = req.UserId == Guid.Empty ? ["A user ID is required."] : [],
-                    [nameof(req.ProductId)] = req.ProductId == Guid.Empty ? ["A product ID is required."] : [],
-                    [nameof(req.Quantity)] = req.Quantity <= 0 ? ["Quantity must be greater than zero."] : []
+                    [nameof(request.ProductId)] = request.ProductId == Guid.Empty ? ["A product ID is required."] : [],
+                    [nameof(request.Quantity)] = request.Quantity <= 0 ? ["Quantity must be greater than zero."] : []
                 }.Where(entry => entry.Value.Length > 0).ToDictionary(entry => entry.Key, entry => entry.Value));
             }
 
             var order = new Order
             {
                 Id = Guid.NewGuid(),
-                UserId = req.UserId,
-                ProductId = req.ProductId,
-                Quantity = req.Quantity,
+                UserId = userId,
+                ProductId = request.ProductId,
+                PaymentMethodId = request.PaymentMethodId,
+                Quantity = request.Quantity,
                 Status = OrderStatus.Pending
             };
-
-            var evt = new OrderCreatedEvent(
-                EventId: Guid.NewGuid(),
-                OccurredOnUtc: DateTime.UtcNow,
-                OrderId: order.Id,
-                UserId: order.UserId,
-                ProductId: order.ProductId,
-                Quantity: order.Quantity);
-
-            var outbox = new OutboxMessage
+            var evt = new OrderCreatedEvent(Guid.NewGuid(), DateTime.UtcNow, order.Id,
+                order.UserId, order.ProductId, order.Quantity, order.PaymentMethodId);
+            db.Orders.Add(order);
+            db.OutboxMessages.Add(new OutboxMessage
             {
                 Id = evt.EventId,
                 Topic = "order-events",
@@ -58,30 +62,27 @@ public static class OrderEndpoints
                 EventType = nameof(OrderCreatedEvent),
                 Payload = JsonSerializer.Serialize(evt),
                 OccurredOnUtc = evt.OccurredOnUtc
-            };
-
-            db.Orders.Add(order);
-            db.OutboxMessages.Add(outbox);
-            await db.SaveChangesAsync(cancellationToken);
-
-            return Results.Accepted($"/api/orders/{order.Id}", new { order.Id, Status = order.Status.ToString() });
+            });
+            await db.SaveChangesAsync(ct);
+            return Results.Accepted($"/api/orders/{order.Id}", new
+            {
+                order.Id,
+                Status = order.Status.ToString(),
+                Message = "Order accepted; inventory reservation and wallet payment are processing."
+            });
         });
 
-        // Return the order's current status and cancellation reason, if present.
-        app.MapGet("/api/orders/{id:guid}", async (Guid id, OrderDbContext db, CancellationToken cancellationToken) =>
+        orders.MapGet("/{id:guid}", async (Guid id, ClaimsPrincipal principal,
+            OrderDbContext db, CancellationToken ct) =>
         {
-            var order = await db.Orders.AsNoTracking().FirstOrDefaultAsync(o => o.Id == id, cancellationToken);
-            return order is not null
-                ? Results.Ok(new
-                {
-                    order.Id,
-                    order.UserId,
-                    order.ProductId,
-                    order.Quantity,
-                    Status = order.Status.ToString(),
-                    order.CancellationReason
-                })
-                : Results.NotFound();
+            if (!TryGetUserId(principal, out var userId)) return Results.Unauthorized();
+            var order = await db.Orders.AsNoTracking()
+                .FirstOrDefaultAsync(candidate => candidate.Id == id && candidate.UserId == userId, ct);
+            return order is null ? Results.NotFound() : Results.Ok(order);
         });
     }
+
+    /// <summary>Reads the customer identifier from the validated JWT subject claim.</summary>
+    private static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId) =>
+        Guid.TryParse(principal.FindFirst("sub")?.Value, out userId);
 }

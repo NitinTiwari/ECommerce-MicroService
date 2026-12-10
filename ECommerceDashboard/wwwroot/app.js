@@ -1,7 +1,12 @@
 (() => {
+  if (!sessionStorage.getItem("accessToken")) {
+    location.replace("/signin.html");
+    return;
+  }
+
   const API_BASE = window.dashboardConfig?.apiBaseUrl || "http://localhost:5111";
   const byId = (id) => document.getElementById(id);
-  const state = { users: [], products: [], orders: [], events: [], deadLetters: [], toastTimer: null };
+  const state = { users: [], products: [], orders: [], wallet: null, paymentMethods: [], events: [], deadLetters: [], toastTimer: null };
 
   // Escapes values before inserting them into HTML.
   function escapeHtml(value) {
@@ -12,10 +17,15 @@
 
   // Sends an API request and turns unsuccessful responses into readable errors.
   async function api(path, options = {}) {
-    const response = await fetch(`${API_BASE}${path}`, {
-      ...options,
-      headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...options.headers }
-    });
+    const headers = { ...(options.body ? { "Content-Type": "application/json" } : {}), ...options.headers };
+    headers.Authorization = `Bearer ${sessionStorage.getItem("accessToken")}`;
+    const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+    if (response.status === 401) {
+      sessionStorage.removeItem("accessToken");
+      sessionStorage.removeItem("currentUser");
+      location.replace("/signin.html");
+      throw new Error("Your session has expired. Please sign in again.");
+    }
     const body = await response.text();
     let data = null;
     if (body) {
@@ -70,35 +80,45 @@
     byId("product-count").textContent = state.products.length;
     byId("inventory-table").innerHTML = state.products.length ? state.products.map((product) => `
       <tr><td class="product-name">${escapeHtml(product.name)}</td>
+      <td>$${Number(product.unitPrice ?? 0).toFixed(2)}</td>
       <td class="stock-value">${Number(product.availableStock ?? 0)}</td>
       <td class="id-cell" title="${escapeHtml(product.id)}">${escapeHtml(String(product.id).slice(0, 8))}…</td></tr>
-    `).join("") : '<tr><td colspan="3" class="empty">No products yet. Add one above.</td></tr>';
+    `).join("") : '<tr><td colspan="4" class="empty">No products yet. Add one above.</td></tr>';
     updateSelect(byId("stock-product"), "Select product", state.products, (p) => p.id, (p) => `${p.name} · ${p.availableStock} available`);
-    updateSelect(byId("order-product"), "Select product", state.products, (p) => p.id, (p) => `${p.name} · ${p.availableStock} available`);
+    updateSelect(byId("price-product"), "Select product", state.products, (p) => p.id, (p) => `${p.name} · $${Number(p.unitPrice ?? 0).toFixed(2)}`);
+    updateSelect(byId("order-product"), "Select product", state.products, (p) => p.id, (p) => `${p.name} · $${Number(p.unitPrice ?? 0).toFixed(2)} · ${p.availableStock} available`);
   }
 
-  // Renders customer choices for order creation.
+  // Shows customer totals while binding order ownership to the signed-in JWT identity.
   function renderUsers() {
     byId("user-count").textContent = state.users.length;
-    updateSelect(byId("order-user"), "Select customer", state.users, (u) => u.id, (u) => `${u.fullName} · ${u.email}`);
-    byId("user-selection").textContent = state.users.length
-      ? `${state.users.length} customer${state.users.length === 1 ? "" : "s"} available for orders`
-      : "Create a customer before placing an order";
+    const user = JSON.parse(sessionStorage.getItem("currentUser") || "{}");
+    byId("user-selection").textContent = user.fullName
+      ? `${user.fullName} · ${user.email}`
+      : "Signed-in customer account";
+  }
+
+  // Renders wallet balance and the saved wallet payment method.
+  function renderWallet() {
+    if (state.wallet) {
+      byId("wallet-balance").textContent = `${state.wallet.currency} ${Number(state.wallet.balance).toFixed(2)}`;
+      byId("wallet-currency").textContent = state.wallet.currency;
+    }
+    updateSelect(byId("payment-method"), "Select wallet", state.paymentMethods,
+      (method) => method.id, (method) => method.displayName);
   }
 
   // Converts the API's order status value into display text.
   function statusLabel(status) {
-    if (status === 0 || status === "0") return "Pending";
-    if (status === 1 || status === "1") return "Confirmed";
-    if (status === 2 || status === "2") return "Cancelled";
-    return String(status ?? "Pending");
+    const labels = { 0: "Pending", 1: "Confirmed", 2: "Cancelled", 3: "Payment pending", 4: "Payment failed", 5: "Partially refunded", 6: "Refunded" };
+    return labels[status] || String(status ?? "Pending");
   }
 
   // Maps an order status to its visual style.
   function statusClass(status) {
     const normalized = statusLabel(status).toLowerCase();
-    if (normalized.includes("confirm")) return "confirmed";
-    if (normalized.includes("cancel")) return "cancelled";
+    if (normalized.includes("confirm") || normalized.includes("refund")) return "confirmed";
+    if (normalized.includes("cancel") || normalized.includes("fail")) return "cancelled";
     return "pending";
   }
 
@@ -107,24 +127,32 @@
     byId("order-count").textContent = state.orders.length;
     byId("orders-table").innerHTML = state.orders.length ? state.orders.slice(0, 20).map((order) => {
       const status = statusLabel(order.status);
+      const refundable = order.paymentId && Number(order.totalAmount) > Number(order.refundedAmount) && [1, 5].includes(Number(order.status));
+      const remaining = Number(order.totalAmount ?? 0) - Number(order.refundedAmount ?? 0);
       return `<tr><td class="order-id" title="${escapeHtml(order.id)}">#${escapeHtml(String(order.id).slice(0, 8))}</td>
         <td class="item-cell">${escapeHtml(String(order.productId).slice(0, 8))}…<small>Qty ${Number(order.quantity)}</small></td>
-        <td><span class="status-badge status-${statusClass(order.status)}">${escapeHtml(status)}</span>${order.cancellationReason ? `<small class="reason">${escapeHtml(order.cancellationReason)}</small>` : ""}</td></tr>`;
-    }).join("") : '<tr><td colspan="3" class="empty">No orders yet. Place one to watch the flow.</td></tr>';
+        <td>$${Number(order.totalAmount ?? 0).toFixed(2)}<small>${escapeHtml(order.paymentStatus || "Pending")}</small></td>
+        <td><span class="status-badge status-${statusClass(order.status)}">${escapeHtml(status)}</span>${order.cancellationReason ? `<small class="reason">${escapeHtml(order.cancellationReason)}</small>` : ""}${refundable ? `<button class="button subtle refund-button" type="button" data-payment-id="${escapeHtml(order.paymentId)}" data-amount="${remaining.toFixed(2)}">Refund $${remaining.toFixed(2)}</button>` : ""}</td></tr>`;
+    }).join("") : '<tr><td colspan="4" class="empty">No orders yet. Place one to watch the flow.</td></tr>';
   }
 
   // Reloads users, products, and orders, then updates their views.
   async function refreshData(showErrors = false) {
     const results = await Promise.allSettled([
-      api("/api/users"), api("/api/inventory"), api("/api/orders")
+      api("/api/users"), api("/api/inventory"), api("/api/orders"),
+      api("/api/wallet"), api("/api/payments/methods")
     ]);
-    const names = ["users", "products", "orders"];
+    const names = ["users", "products", "orders", "wallet", "paymentMethods"];
     results.forEach((result, index) => {
-      if (result.status === "fulfilled") state[names[index]] = Array.isArray(result.value) ? result.value : [];
-      else if (showErrors) showToast(`${names[index]}: ${result.reason.message}`, true);
+      if (result.status === "fulfilled") {
+        state[names[index]] = index < 3
+          ? (Array.isArray(result.value) ? result.value : [])
+          : (index === 3 ? result.value : (Array.isArray(result.value) ? result.value : []));
+      } else if (showErrors) showToast(`${names[index]}: ${result.reason.message}`, true);
     });
     renderUsers();
     renderInventory();
+    renderWallet();
     renderOrders();
   }
 
@@ -146,26 +174,28 @@
     }
   }
 
-  byId("user-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    try {
-      const user = await submitForm(form, "/api/users", { fullName: data.get("fullName"), email: data.get("email") }, "Customer created. UserCreatedEvent will appear when the outbox publishes.");
-      byId("order-user").value = user.id;
-    } catch { /* The error is shown in the dashboard toast. */ }
-  });
-
   byId("product-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     try {
       const product = await submitForm(event.currentTarget, "/api/inventory", {
-        name: data.get("name"), initialStock: Number(data.get("initialStock"))
-      }, "Product created. ProductCreatedEvent will appear in the inventory event stream.");
+        name: data.get("name"), unitPrice: Number(data.get("unitPrice")), initialStock: Number(data.get("initialStock"))
+      }, "Product created with its wallet checkout price.");
       byId("order-product").value = product.id;
       byId("stock-product").value = product.id;
     } catch { /* The error is shown in the dashboard toast. */ }
+  });
+
+  byId("price-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    try {
+      await api(`/api/inventory/${encodeURIComponent(data.get("productId"))}/price`, {
+        method: "PUT", body: JSON.stringify({ unitPrice: Number(data.get("unitPrice")) })
+      });
+      showToast("Catalog price updated.");
+      await refreshData();
+    } catch (error) { showToast(error.message, true); }
   });
 
   byId("stock-form").addEventListener("submit", async (event) => {
@@ -186,10 +216,42 @@
     const data = new FormData(form);
     try {
       await submitForm(form, "/api/orders", {
-        userId: data.get("userId"), productId: data.get("productId"), quantity: Number(data.get("quantity"))
-      }, "Order accepted. Follow order-events and inventory-events in the live stream.");
+        productId: data.get("productId"),
+        quantity: Number(data.get("quantity")),
+        paymentMethodId: data.get("paymentMethodId")
+      }, "Order accepted. Inventory reservation and wallet payment are processing.");
       form.elements.quantity.value = "1";
     } catch { /* The error is shown in the dashboard toast. */ }
+  });
+
+  byId("wallet-topup-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const amount = Number(new FormData(form).get("amount"));
+    try {
+      await api("/api/wallet/top-up", {
+        method: "POST",
+        headers: { "Idempotency-Key": crypto.randomUUID() },
+        body: JSON.stringify({ amount })
+      });
+      showToast("Development wallet funds added.");
+      await refreshData();
+    } catch (error) { showToast(error.message, true); }
+  });
+
+  byId("orders-table").addEventListener("click", async (event) => {
+    const button = event.target.closest(".refund-button");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await api(`/api/payments/${encodeURIComponent(button.dataset.paymentId)}/refund`, {
+        method: "POST",
+        body: JSON.stringify({ amount: Number(button.dataset.amount), idempotencyKey: crypto.randomUUID() })
+      });
+      showToast("Refund credited to your wallet.");
+      await refreshData();
+    } catch (error) { showToast(error.message, true); }
+    finally { button.disabled = false; }
   });
 
   byId("refresh-button").addEventListener("click", () => refreshData(true));
@@ -262,24 +324,71 @@
   }
 
   // Opens the server-sent event stream and tracks reconnect state.
-  function connectEventStream() {
+  async function readEventStream() {
+    const token = sessionStorage.getItem("accessToken");
+    const response = await fetch("/api/events/stream", {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+
+    if (response.status === 401) {
+      sessionStorage.removeItem("accessToken");
+      sessionStorage.removeItem("currentUser");
+      location.replace("/signin.html");
+      return;
+    }
+    if (!response.ok || !response.body) throw new Error(`Event stream failed (${response.status}).`);
+
+    markConnection("kafka-dot", "kafka-status", true, "Connected");
     const streamState = byId("stream-state");
-    const source = new EventSource("/api/events/stream");
-    source.onopen = () => {
-      markConnection("kafka-dot", "kafka-status", true, "Connected");
-      streamState.textContent = "LIVE";
-      streamState.classList.remove("offline");
-    };
-    source.onmessage = (message) => {
-      try { addEvent(JSON.parse(message.data)); }
-      catch (error) { console.error("Invalid Kafka event sent to dashboard", error); }
-    };
-    source.onerror = () => {
-      markConnection("kafka-dot", "kafka-status", false, "Reconnecting");
-      streamState.textContent = "RETRYING";
-      streamState.classList.add("offline");
-    };
+    streamState.textContent = "LIVE";
+    streamState.classList.remove("offline");
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary >= 0) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const data = frame.split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trimStart())
+            .join("\n");
+          if (data) addEvent(JSON.parse(data));
+          boundary = buffer.indexOf("\n\n");
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    throw new Error("Event stream closed.");
   }
+
+  async function connectEventStream() {
+    while (sessionStorage.getItem("accessToken")) {
+      try {
+        await readEventStream();
+      } catch (error) {
+        if (!sessionStorage.getItem("accessToken")) return;
+        console.warn("Kafka event stream disconnected; reconnecting.", error);
+        markConnection("kafka-dot", "kafka-status", false, "Reconnecting");
+        byId("stream-state").textContent = "RETRYING";
+        byId("stream-state").classList.add("offline");
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    }
+  }
+
+  byId("logout-button").addEventListener("click", () => {
+    sessionStorage.removeItem("accessToken");
+    sessionStorage.removeItem("currentUser");
+    location.replace("/signin.html");
+  });
 
   checkGateway();
   refreshData(true);
